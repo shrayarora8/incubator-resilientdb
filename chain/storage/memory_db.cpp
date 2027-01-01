@@ -282,6 +282,21 @@ int MemoryDB::SetSnapshotItem(const std::string& key, const std::string& value) 
   return SetValue(key, history.value().rbegin()->value());
 }
 
+bool MemoryDB::ReplaceSnapshot(const SnapshotItems& items, bool extended) {
+  MemoryDB staged;
+  for (const auto& [key, value] : items) {
+    int result = extended ? staged.SetSnapshotItem(key, value)
+                          : staged.SetValue(key, value);
+    if (result != 0) return false;
+  }
+
+  kv_map_.swap(staged.kv_map_);
+  kv_map_with_v_.swap(staged.kv_map_with_v_);
+  kv_map_with_seq_.swap(staged.kv_map_with_seq_);
+  ck_map_.swap(staged.ck_map_);
+  return true;
+}
+
 void MemoryDB::Clear() {
   kv_map_.clear();
   kv_map_with_v_.clear();

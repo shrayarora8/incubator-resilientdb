@@ -56,7 +56,6 @@ enum class ProgressState { PROBE, REPLICATE, SNAPSHOT };
 
 #ifdef RAFT_DEBUG
 #include <sys/resource.h>
-#include <sys/sysinfo.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -437,7 +436,7 @@ class Raft : public common::ProtocolBase {
 #endif
   void TruncatePrefixLocked(uint64_t snapshot_index);
   void SendSnapshotsToBehindFollowersLocked();
-  std::string ReadSnapshotFileData(std::string snapshot_file_path_);
+  std::optional<std::string> ReadSnapshotFileData(const std::string& path);
   void SetRoleLocked(Role role);  // Must be called under mutex_.
 
   // Writes the current storage state machine snapshot to snapshot_file_path_
@@ -503,6 +502,8 @@ class Raft : public common::ProtocolBase {
   // 1 MiB per snapshot chunk
   static constexpr size_t chunk_size_in_bytes_ = 1 * 1024 * 1024;
 
+  // Serializes send/receive file operations. Acquire before mutex_.
+  std::mutex snapshot_file_mutex_;
   // final committed snapshot path
   std::string snapshot_file_path_;
   // temp path used during leader serialization

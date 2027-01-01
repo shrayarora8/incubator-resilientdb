@@ -521,23 +521,36 @@ std::vector<std::string> ResLevelDB::GetByCompositeKeyPrefix(
   return out;
 }
 
-// Iterate every key and batch-delete it, then flush to disk.
-void ResLevelDB::Clear() {
-  leveldb::WriteBatch batch;
-  leveldb::Iterator* it = db_->NewIterator(leveldb::ReadOptions());
+bool ResLevelDB::ReplaceSnapshot(const SnapshotItems& items, bool /*extended*/) {
+  // Both formats already contain the exact bytes to put into LevelDB.
+  // Keep pending writes and cached reads intact until the batch commits.
+  leveldb::WriteBatch replacement;
+  std::unique_ptr<leveldb::Iterator> it(
+      db_->NewIterator(leveldb::ReadOptions()));
   for (it->SeekToFirst(); it->Valid(); it->Next()) {
-    batch.Delete(it->key());
+    replacement.Delete(it->key());
   }
-  delete it;
+  if (!it->status().ok()) return false;
+  for (const auto& [key, value] : items) {
+    if (key == ckpt_key) return false;
+    replacement.Put(key, value);
+  }
   leveldb::WriteOptions opts;
   opts.sync = true;
-  db_->Write(opts, &batch);
-  // Clear any unflushed in-memory batch.
-  batch_.Clear();
-
-  if (block_cache_) {
-    block_cache_->Flush();
+  auto status = db_->Write(opts, &replacement);
+  if (!status.ok()) {
+    LOG(ERROR) << "Snapshot replacement failed: " << status.ToString();
+    return false;
   }
+  batch_.Clear();
+  if (block_cache_) block_cache_->Flush();
+  last_ckpt_ = 0;
+  update_time_ = 0;
+  return true;
+}
+
+void ResLevelDB::Clear() {
+  ReplaceSnapshot({}, /*extended=*/false);
 }
 
 }  // namespace storage

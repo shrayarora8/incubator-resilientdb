@@ -42,22 +42,48 @@ class LevelDBTest : public ::testing::TestWithParam<CacheConfig> {
  protected:
   LevelDBTest() {
     LevelDBInfo config;
+    config.set_path(::testing::TempDir() + "leveldb_cache_test");
+    std::filesystem::remove_all(config.path());
     if (GetParam() == CacheConfig::ENABLED) {
       config.set_enable_block_cache(true);
       config.set_block_cache_capacity(1000);
-    } else {
-      Reset();
     }
     storage = std::make_unique<TestableResLevelDB>(config);
   }
 
  protected:
   std::unique_ptr<TestableResLevelDB> storage;
-  std::string path_ = "/tmp/leveldb_test";
-
- private:
-  void Reset() { std::filesystem::remove_all(path_.c_str()); }
 };
+
+TEST(LevelDBSnapshotTest, PendingWritesSurviveFailureButNotReplacement) {
+  LevelDBInfo config;
+  config.set_path(::testing::TempDir() + "snapshot_pending_writes");
+  config.set_write_batch_size(1 << 20);
+  config.set_enable_block_cache(true);
+  {
+    ResLevelDB db(config);
+    ASSERT_EQ(db.SetValueWithSeq("old", "pending", 9), 0);
+    EXPECT_FALSE(db.ReplaceSnapshot(
+        {{"new", "value"}, {"leveldb_checkpoint", "bad"}}, false));
+    EXPECT_EQ(db.GetLastCheckpoint(), 9u);
+    EXPECT_EQ(db.GetValueWithSeq("old", 9).first, "pending");
+    ASSERT_TRUE(db.Flush(true));
+    EXPECT_EQ(db.GetValue("new"), "");
+    ASSERT_EQ(db.SetValue("buffered", "stale"), 0);
+    ASSERT_TRUE(db.ReplaceSnapshot({{"new", "value"}}, false));
+    ASSERT_TRUE(db.Flush(true));
+    EXPECT_EQ(db.GetLastCheckpoint(), 0u);
+    EXPECT_EQ(db.GetValue("old"), "");
+    EXPECT_EQ(db.GetValue("buffered"), "");
+  }
+  {
+    ResLevelDB reopened(config);
+    EXPECT_EQ(reopened.GetValue("old"), "");
+    EXPECT_EQ(reopened.GetValue("buffered"), "");
+    EXPECT_EQ(reopened.GetValue("new"), "value");
+  }
+  std::filesystem::remove_all(config.path());
+}
 
 TEST_P(LevelDBTest, BlockCacheEnabled) {
   if (GetParam() == CacheConfig::ENABLED) {
@@ -96,9 +122,11 @@ TEST_P(LevelDBTest, CacheEvictionPolicy) {
     std::string value_1001 = "value_1001";
     EXPECT_EQ(storage->SetValue(key_1001, value_1001), 0);
 
-    // Check that the 1001st value is not present in the cache
+    // Opening the DB already reads the checkpoint. Count only this lookup.
+    const int misses = storage->block_cache_->GetCacheMisses();
+    // The first key was evicted and must be read from disk.
     EXPECT_TRUE(storage->GetValue("key_1") == "value_1");
-    EXPECT_EQ(storage->block_cache_->GetCacheMisses(), 1);
+    EXPECT_EQ(storage->block_cache_->GetCacheMisses(), misses + 1);
 
     // Expect key_2 to be present in cache and hence a cache hit
     EXPECT_TRUE(storage->GetValue("key_2") == "value_2");

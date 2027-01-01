@@ -336,6 +336,67 @@ TEST_P(IndexedSnapshotTest, SnapshotFileWrittenToFollowerDisk) {
   }
 }
 
+TEST_P(IndexedSnapshotTest, FailedReplacementPreservesSnapshotAndAllowsRetry) {
+  auto store = NewStore(follower_log_);
+  ResDBConfig cfg = MakeConfig(follower_log_, 2);
+  RaftRecovery recovery(cfg, nullptr, store.get(), nullptr);
+  MockSignatureVerifier verifier;
+  MockLeaderElectionManager election(cfg);
+  MockReplicaCommunicator communicator;
+  Raft follower(2, 1, 4, &verifier, &election, &communicator, &recovery, cfg);
+  follower.SetStateForTest({.current_term = 5, .role = Role::FOLLOWER});
+  EXPECT_CALL(election, OnHeartbeat()).Times(AnyNumber());
+  std::vector<InstallSnapshotResponse> responses;
+  follower.SetSingleCallFunc(
+      [&](int type, const google::protobuf::Message& msg, int) {
+        EXPECT_EQ(type, MessageType::InstallSnapshotResponseMsg);
+        responses.push_back(dynamic_cast<const InstallSnapshotResponse&>(msg));
+        return 0;
+      });
+  auto send = [&](uint64_t index, const std::string& data) {
+    auto chunk = MakeChunk(5, 1, index, 5, 0, data, /*done=*/true);
+    follower.ReceiveInstallSnapshot(std::make_unique<InstallSnapshot>(chunk));
+  };
+
+  // Valid framing and a valid first index, followed by an invalid history
+  // under a reserved LevelDB key. Both backends reject the second record.
+  const auto marker = storage::EncodeCompositeKey("city", {"Davis"}, "new");
+  const auto invalid = std::string(4, '\xff') + LegacyFrame(marker, "") +
+                       LegacyFrame("leveldb_checkpoint", "invalid");
+  const auto path = follower.GetSnapshotFilePath();
+  send(10, invalid);
+  ASSERT_EQ(responses.size(), 1u);
+  EXPECT_FALSE(responses.back().transfer_complete());
+  EXPECT_FALSE(FileExists(path));
+  EXPECT_EQ(follower.GetSnapshotLastIndex(), 0u);
+
+  const auto original = LegacyFrame("original", "value");
+  send(10, original);
+  ASSERT_EQ(responses.size(), 2u);
+  ASSERT_TRUE(responses.back().transfer_complete());
+  send(20, invalid);
+  ASSERT_EQ(responses.size(), 3u);
+  EXPECT_FALSE(responses.back().transfer_complete());
+  EXPECT_TRUE(responses.back().need_snapshot());
+  EXPECT_EQ(responses.back().bytes_stored(), 0u);
+  EXPECT_EQ(follower.GetSnapshotLastIndex(), 10u);
+  EXPECT_EQ(follower.GetCommitIndex(), 10u);
+  EXPECT_EQ(ReadFileContents(path), original);
+  EXPECT_FALSE(FileExists(path + ".recv.tmp"));
+  EXPECT_FALSE(FileExists(path + ".prev"));
+  EXPECT_EQ(store->GetValue("original"), "value");
+  EXPECT_TRUE(store->GetByCompositeKeyPrefix(marker).empty());
+
+  const auto replacement = LegacyFrame("new", "ok");
+  send(20, replacement);
+  ASSERT_EQ(responses.size(), 4u);
+  EXPECT_TRUE(responses.back().transfer_complete());
+  EXPECT_EQ(follower.GetSnapshotLastIndex(), 20u);
+  EXPECT_EQ(ReadFileContents(path), replacement);
+  EXPECT_EQ(store->GetValue("original"), "");
+  EXPECT_EQ(store->GetValue("new"), "ok");
+}
+
 INSTANTIATE_TEST_SUITE_P(Backends, IndexedSnapshotTest, ::testing::Bool());
 
 // Test 2: A follower that has not received the final chunk starts fresh on the
@@ -611,7 +672,7 @@ TEST_F(RaftSnapshotFileTest, FollowerMetadataSurvivesRestartAfterSnapshot) {
 
   ResDBConfig follower_cfg = MakeConfig(follower_log_, 2);
   // Use a real MemoryDB; it is the same object across both lifetimes so we
-  // can observe that Clear() + SetValue() happened (MemoryDB keeps state in
+  // can observe that snapshot replacement happened (MemoryDB keeps state in
   // memory, but WriteMetadata() persists snapshot_last_index to disk).
   auto follower_storage = resdb::storage::NewMemoryDB();
   follower_storage->SetValueWithVersion("stale_data", "will_be_cleared", 0);
