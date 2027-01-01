@@ -21,6 +21,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,8 @@ namespace resdb {
 
 class Storage {
  public:
+  using SnapshotItems = std::vector<std::pair<std::string, std::string>>;
+
   Storage() = default;
   virtual ~Storage() = default;
 
@@ -67,11 +70,22 @@ class Storage {
       const std::string& prefix) = 0;
   virtual int UpdateCompositeKey(const std::string& old_composite_key,
                                  const std::string& new_composite_key) = 0;
+
+  // Raft needs the stored value histories and index markers hidden from scans.
+  virtual std::optional<SnapshotItems> GetSnapshotItems() {
+    return SnapshotItems{};
+  }
+  // Replace the entire store or leave it unchanged on failure. Legacy
+  // snapshots contain plain values, extended snapshots include histories.
+  // Backends without atomic replacement must reject the install.
+  virtual bool ReplaceSnapshot(const SnapshotItems& items, bool extended) {
+    return false;
+  }
+
   // Default no-op SQL execution for non-SQL backends.
   virtual std::string ExecuteSQL(const std::string& sql_string) { return ""; }
 
   // Atomically remove all keys from the store.
-  // Used by Raft snapshot installation to reset state before replaying.
   virtual void Clear() {};
 
   virtual bool Flush(bool should_sync = false) { return true; };

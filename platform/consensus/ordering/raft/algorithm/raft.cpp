@@ -32,6 +32,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <optional>
 
 #include "chain/storage/storage.h"
 #include "common/crypto/signature_verifier.h"
@@ -1664,66 +1665,89 @@ void Raft::SendSnapshotsToBehindFollowersLocked() {
   }
 }
 
-// Serialize the storage state machine snapshot.
-// Format per entry: [4-byte key_len][key][4-byte val_len][val].
-static std::string SerializeSnapshot(Storage* storage) {
-  LOG(INFO) << "Serializing Storage snapshot";
-  std::string data;
-  if (!storage) {
-    return data;
-  }
+// Keep the legacy key/value frames first. Old readers stop at the oversized
+// key length. Updated readers use the complete histories and indexes after it.
+constexpr uint32_t kSnapshotExtension = UINT32_MAX;
 
-  for (const auto& [key, value_ver] : storage->GetAllItems()) {
-    const std::string& value = value_ver.first;
+static std::optional<std::string> SerializeSnapshot(Storage* storage) {
+  std::string data;
+  if (!storage) return data;
+  auto items = storage->GetSnapshotItems();
+  if (!items) return std::nullopt;
+
+  auto append = [&](const std::string& key, const std::string& value) {
     uint32_t key_length = static_cast<uint32_t>(key.size());
     uint32_t value_length = static_cast<uint32_t>(value.size());
     data.append(reinterpret_cast<const char*>(&key_length), 4);
     data.append(key);
     data.append(reinterpret_cast<const char*>(&value_length), 4);
     data.append(value);
+  };
+  for (const auto& [key, value_ver] : storage->GetAllItems()) {
+    append(key, value_ver.first);
+  }
+  if (!items->empty()) {
+    data.append(reinterpret_cast<const char*>(&kSnapshotExtension), 4);
+    for (const auto& [key, value] : *items) append(key, value);
   }
   return data;
 }
 
-static void ApplySnapshot(Storage* storage, const std::string& raw) {
-  if (!storage) {
-    return;
-  }
-  LOG(INFO) << "Applying Snapshot";
-
-  // Clear existing storage before applying snapshot.
-  storage->Clear();
-  if (raw.empty()) {
-    storage->Flush(true);
-    return;
-  }
+static bool InstallSnapshotFile(Storage* storage, const std::string& raw,
+                                const std::string& pending,
+                                const std::string& committed) {
+  if (!storage) return false;
+  // Validate framing before replacing either the file or the live store.
+  Storage::SnapshotItems items;
+  bool extended = false;
   size_t pos = 0;
-  while (pos + 8 <= raw.size()) {
-    uint32_t key_length;
+  while (pos < raw.size()) {
+    if (pos + 4 > raw.size()) return false;
+    uint32_t key_length, value_length;
     std::memcpy(&key_length, raw.data() + pos, 4);
     pos += 4;
-    if (pos + key_length > raw.size()) {
-      break;
+    if (key_length == kSnapshotExtension) {
+      if (extended) return false;
+      extended = true;
+      items.clear();
+      continue;
     }
-    std::string key(raw.data() + pos, key_length);
+    if (pos + key_length + 4 > raw.size()) return false;
+    const char* key = raw.data() + pos;
     pos += key_length;
-
-    uint32_t value_length;
-    if (pos + 4 > raw.size()) {
-      break;
-    }
     std::memcpy(&value_length, raw.data() + pos, 4);
     pos += 4;
-    if (pos + value_length > raw.size()) {
-      break;
-    }
-    std::string val(raw.data() + pos, value_length);
+    if (pos + value_length > raw.size()) return false;
+    items.emplace_back(std::string(key, key_length),
+                       std::string(raw.data() + pos, value_length));
     pos += value_length;
-
-    storage->SetValue(key, val);
   }
-  // Flush storage to disk before WriteMetadataLocked().
-  storage->Flush(/*should_sync=*/true);
+  if (extended && items.empty()) return false;
+
+  // Keep the previous inode until storage commits. If publication fails,
+  // no storage changes have been made. If storage rejects the replacement,
+  // restore the previous file (or remove the first, failed snapshot).
+  const std::string backup = committed + ".prev";
+  const bool had_snapshot = link(committed.c_str(), backup.c_str()) == 0;
+  if (!had_snapshot && errno != ENOENT) {
+    PLOG(ERROR) << "Cannot back up snapshot";
+    return false;
+  }
+  if (rename(pending.c_str(), committed.c_str()) != 0) {
+    PLOG(ERROR) << "Cannot publish received snapshot";
+    if (had_snapshot) unlink(backup.c_str());
+    return false;
+  }
+  if (!storage->ReplaceSnapshot(items, extended)) {
+    int result = had_snapshot ? rename(backup.c_str(), committed.c_str())
+                              : unlink(committed.c_str());
+    if (result != 0) PLOG(ERROR) << "Cannot roll back snapshot file";
+    return false;
+  }
+  if (had_snapshot && unlink(backup.c_str()) != 0) {
+    PLOG(WARNING) << "Cannot remove previous snapshot";
+  }
+  return true;
 }
 
 // Send one chunk of a snapshot to a follower whose log has fallen behind the
@@ -1734,6 +1758,7 @@ void Raft::SendInstallSnapshot(int follower_id, size_t byte_offset) {
   LOG(INFO) << "SendInstallSnapshot to follower " << follower_id
             << " at offset " << byte_offset;
 
+  std::unique_lock<std::mutex> file_lock(snapshot_file_mutex_);
   // Gather snapshot metadata under the lock.
   uint64_t term;
   uint64_t last_included_index;
@@ -1749,7 +1774,11 @@ void Raft::SendInstallSnapshot(int follower_id, size_t byte_offset) {
   // is consistent with the current snapshot point. Write to a temp path then
   // rename so we never serve a partially-written file.
   if (byte_offset == 0) {
-    std::string serialized = SerializeSnapshot(recovery_->GetStorage());
+    auto serialized = SerializeSnapshot(recovery_->GetStorage());
+    if (!serialized) {
+      LOG(ERROR) << "Failed to export Raft snapshot";
+      return;
+    }
 
     int tmp_fd =
         open(snapshot_tmp_path_.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0666);
@@ -1759,8 +1788,8 @@ void Raft::SendInstallSnapshot(int follower_id, size_t byte_offset) {
       return;
     }
 
-    const char* ptr = serialized.data();
-    size_t remaining = serialized.size();
+    const char* ptr = serialized->data();
+    size_t remaining = serialized->size();
     while (remaining > 0) {
       ssize_t written = write(tmp_fd, ptr, remaining);
       if (written <= 0) {
@@ -1791,6 +1820,7 @@ void Raft::SendInstallSnapshot(int follower_id, size_t byte_offset) {
   // Open the committed snapshot file and read one chunk starting at
   // byte_offset.
   int snap_fd = open(snapshot_file_path_.c_str(), O_RDONLY);
+  file_lock.unlock();
   if (snap_fd < 0) {
     LOG(ERROR) << __FUNCTION__ << ": failed to open snapshot file "
                << snapshot_file_path_ << ": " << strerror(errno);
@@ -1866,6 +1896,7 @@ void Raft::SendInstallSnapshot(int follower_id, size_t byte_offset) {
 
 bool Raft::ReceiveInstallSnapshot(std::unique_ptr<InstallSnapshot> is) {
   LOG(INFO) << "Snapshot chunk received";
+  std::unique_lock<std::mutex> file_lock(snapshot_file_mutex_);
 
   int leader_id = is->leader_id();
   uint64_t incoming_offset = is->offset();
@@ -1964,12 +1995,9 @@ bool Raft::ReceiveInstallSnapshot(std::unique_ptr<InstallSnapshot> is) {
         return;
       }
 
-      // Discard any in-progress transfer from this leader and start fresh.
-      auto existing = pending_snapshot_chunks_.find(leader_id);
-      bool snapshot_was_in_progress_for_this_leader =
-          existing != pending_snapshot_chunks_.end();
-      if (snapshot_was_in_progress_for_this_leader) {
-        AbortPendingLocked(existing);
+      // All leaders share a single receive path. Retire any prior writer.
+      while (!pending_snapshot_chunks_.empty()) {
+        AbortPendingLocked(pending_snapshot_chunks_.begin());
       }
 
       // Open a new temp file for this snapshot transfer.
@@ -2032,6 +2060,7 @@ bool Raft::ReceiveInstallSnapshot(std::unique_ptr<InstallSnapshot> is) {
     // can operate without holding the lock or dereferencing a map pointer.
     pending_fd = it->second.fd;
     pending_tmp_path = it->second.tmp_path;
+    bytes_stored = it->second.expected_offset;
     remaining = is->data().size();
 
     if (done) {
@@ -2105,17 +2134,21 @@ bool Raft::ReceiveInstallSnapshot(std::unique_ptr<InstallSnapshot> is) {
     }
   }();
 
-  if (demoted) {
-    leader_election_manager_->OnRoleChange();
-  }
-  if (tr != TermRelation::STALE) {
-    leader_election_manager_->OnHeartbeat();
-  }
-
-  if (should_install) {
-    LOG(INFO) << "All snapshot chunks received, applying snapshot";
-    {
-      std::lock_guard<std::mutex> lk(mutex_);
+  if (should_install && !ready_to_respond) {
+    auto data = ReadSnapshotFileData(tmp_path_to_rename);
+    std::lock_guard<std::mutex> lk(mutex_);
+    our_term = current_term_;
+    // The term or commit index can advance while chunks are being written.
+    if (is->term() != current_term_ || last_included_index <= commit_index_) {
+      unlink(tmp_path_to_rename.c_str());
+      SetSnapshotResponse(/*need_snapshot=*/false, /*stored=*/0);
+    } else if (!data || data->size() != bytes_stored ||
+               !InstallSnapshotFile(recovery_->GetStorage(), *data,
+                                    tmp_path_to_rename, snapshot_file_path_)) {
+      unlink(tmp_path_to_rename.c_str());
+      LOG(ERROR) << "Failed to install Raft snapshot";
+      SetSnapshotResponse(/*need_snapshot=*/true, /*stored=*/0);
+    } else {
       log_.clear();
       LogEntry sentinel;
       sentinel.entry.set_term(last_included_term);
@@ -2129,20 +2162,18 @@ bool Raft::ReceiveInstallSnapshot(std::unique_ptr<InstallSnapshot> is) {
       last_committed_ = last_included_index;
       truncated_last_index_ = last_included_index;
       truncated_last_term_ = last_included_term;
+      WriteMetadataLocked();
+      LOG(INFO) << "ReceiveInstallSnapshot: installed snapshot up to index="
+                << last_included_index;
     }
+  }
 
-    if (rename(tmp_path_to_rename.c_str(), snapshot_file_path_.c_str()) < 0) {
-      LOG(ERROR) << "ReceiveInstallSnapshot: rename failed: "
-                 << strerror(errno);
-    }
-
-    std::string full_data = ReadSnapshotFileData(tmp_path_to_rename);
-
-    ApplySnapshot(recovery_->GetStorage(), full_data);
-    std::lock_guard<std::mutex> lk(mutex_);
-    WriteMetadataLocked();
-    LOG(INFO) << "ReceiveInstallSnapshot: installed snapshot up to index="
-              << last_included_index;
+  file_lock.unlock();
+  if (demoted) {
+    leader_election_manager_->OnRoleChange();
+  }
+  if (tr != TermRelation::STALE) {
+    leader_election_manager_->OnHeartbeat();
   }
 
   // Send final ACK.
@@ -2159,40 +2190,27 @@ bool Raft::ReceiveInstallSnapshot(std::unique_ptr<InstallSnapshot> is) {
   return true;
 }
 
-std::string Raft::ReadSnapshotFileData(std::string tmp_path_to_rename) {
-  std::string full_data;
-  int snapshot_fd = open(snapshot_file_path_.c_str(), O_RDONLY);
-  bool primary_path_open_failed = (snapshot_fd < 0);
-  if (primary_path_open_failed) {
-    snapshot_fd = open(tmp_path_to_rename.c_str(), O_RDONLY);
+std::optional<std::string> Raft::ReadSnapshotFileData(const std::string& path) {
+  int fd = open(path.c_str(), O_RDONLY);
+  if (fd < 0) return std::nullopt;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || st.st_size < 0) {
+    close(fd);
+    return std::nullopt;
   }
-  bool snapshot_file_failed_to_open = (snapshot_fd < 0);
-  if (snapshot_file_failed_to_open) {
-    LOG(ERROR)
-        << "ReceiveInstallSnapshot: failed to open snapshot to be applied: "
-        << strerror(errno);
-  } else {
-    struct stat st;
-    if (fstat(snapshot_fd, &st) == 0) {
-      full_data.resize(static_cast<size_t>(st.st_size));
-      size_t bytes_read = 0;
-      while (bytes_read < full_data.size()) {
-        ssize_t bytes_this_read =
-            read(snapshot_fd, full_data.data() + bytes_read,
-                 full_data.size() - bytes_read);
-        bool read_failed = (bytes_this_read <= 0);
-        if (read_failed) {
-          LOG(ERROR) << "ReceiveInstallSnapshot: read failed: "
-                     << strerror(errno);
-          break;
-        }
-        bytes_read += static_cast<size_t>(bytes_this_read);
-      }
+  std::string data(static_cast<size_t>(st.st_size), '\0');
+  size_t offset = 0;
+  while (offset < data.size()) {
+    ssize_t n = read(fd, data.data() + offset, data.size() - offset);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) {
+      close(fd);
+      return std::nullopt;
     }
-    close(snapshot_fd);
+    offset += static_cast<size_t>(n);
   }
-
-  return full_data;
+  close(fd);
+  return data;
 }
 
 bool Raft::ReceiveInstallSnapshotResponse(

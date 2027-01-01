@@ -203,10 +203,18 @@ std::string ResLevelDB::GetValue(const std::string& key) {
 std::string ResLevelDB::GetRange(const std::string& min_key,
                                  const std::string& max_key) {
   std::string values = "[";
+  // Hide composite-key index entries from user-facing scans.
+  const std::string ck_prefix =
+      std::string(kCompositeKeyNamespace) + kCompositeKeyDelim;
+
   leveldb::Iterator* it = db_->NewIterator(leveldb::ReadOptions());
   bool first_iteration = true;
   for (it->Seek(min_key); it->Valid() && it->key().ToString() <= max_key;
        it->Next()) {
+    if (it->key().size() >= ck_prefix.size() &&
+        memcmp(it->key().data(), ck_prefix.data(), ck_prefix.size()) == 0) {
+      continue;
+    }
     if (!first_iteration) values.append(",");
     first_iteration = false;
     values.append(it->value().ToString());
@@ -480,6 +488,20 @@ int ResLevelDB::UpdateCompositeKey(const std::string& old_composite_key,
   return s.ok() ? 0 : -1;
 }
 
+std::optional<Storage::SnapshotItems> ResLevelDB::GetSnapshotItems() {
+  if (!Flush(/*should_sync=*/true)) return std::nullopt;
+  SnapshotItems items;
+  std::unique_ptr<leveldb::Iterator> it(
+      db_->NewIterator(leveldb::ReadOptions()));
+  for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    if (it->key() != ckpt_key) {
+      items.emplace_back(it->key().ToString(), it->value().ToString());
+    }
+  }
+  if (!it->status().ok()) return std::nullopt;
+  return items;
+}
+
 std::vector<std::string> ResLevelDB::GetByCompositeKeyPrefix(
     const std::string& prefix) {
   std::vector<std::string> out;
@@ -499,23 +521,36 @@ std::vector<std::string> ResLevelDB::GetByCompositeKeyPrefix(
   return out;
 }
 
-// Iterate every key and batch-delete it, then flush to disk.
-void ResLevelDB::Clear() {
-  leveldb::WriteBatch batch;
-  leveldb::Iterator* it = db_->NewIterator(leveldb::ReadOptions());
+bool ResLevelDB::ReplaceSnapshot(const SnapshotItems& items, bool /*extended*/) {
+  // Both formats already contain the exact bytes to put into LevelDB.
+  // Keep pending writes and cached reads intact until the batch commits.
+  leveldb::WriteBatch replacement;
+  std::unique_ptr<leveldb::Iterator> it(
+      db_->NewIterator(leveldb::ReadOptions()));
   for (it->SeekToFirst(); it->Valid(); it->Next()) {
-    batch.Delete(it->key());
+    replacement.Delete(it->key());
   }
-  delete it;
+  if (!it->status().ok()) return false;
+  for (const auto& [key, value] : items) {
+    if (key == ckpt_key) return false;
+    replacement.Put(key, value);
+  }
   leveldb::WriteOptions opts;
   opts.sync = true;
-  db_->Write(opts, &batch);
-  // Clear any unflushed in-memory batch.
-  batch_.Clear();
-
-  if (block_cache_) {
-    block_cache_->Flush();
+  auto status = db_->Write(opts, &replacement);
+  if (!status.ok()) {
+    LOG(ERROR) << "Snapshot replacement failed: " << status.ToString();
+    return false;
   }
+  batch_.Clear();
+  if (block_cache_) block_cache_->Flush();
+  last_ckpt_ = 0;
+  update_time_ = 0;
+  return true;
+}
+
+void ResLevelDB::Clear() {
+  ReplaceSnapshot({}, /*extended=*/false);
 }
 
 }  // namespace storage
